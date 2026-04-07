@@ -1,0 +1,276 @@
+Part 1: Code Review & Debugging (30 minutes)
+A previous intern wrote this API endpoint for adding new products. Something is wrong - the code compiles but doesn't work as expected in production.
+@app.route('/api/products', methods=['POST'])
+def create_product():
+    data = request.json
+    
+    # Create new product
+    product = Product(
+        name=data['name'],
+        sku=data['sku'],
+        price=data['price'],
+        warehouse_id=data['warehouse_id']
+    )
+    
+    db.session.add(product)
+    db.session.commit()
+    
+    # Update inventory count
+    inventory = Inventory(
+        product_id=product.id,
+        warehouse_id=data['warehouse_id'],
+        quantity=data['initial_quantity']
+    )
+    
+    db.session.add(inventory)
+    db.session.commit()
+    
+    return {"message": "Product created", "product_id": product.id}
+
+Solution Part 1 :
+Issues in the Given Code
+1.	Missing or null fields can break the API 
+2.	Duplicate SKUs can be created 
+3.	Product tied to only one warehouse But requirement: multiple warehouses 
+4.	Price Handling Should use BigDecimal, not double 
+5.	No Error Handling in API
+Fixed Version (Spring Boot)
+-	Controller
+@RestController
+@RequestMapping("/api/products")
+public class ProductController {
+    @Autowired
+    private ProductService productService;
+    @PostMapping
+    public ResponseEntity<?> createProduct(@RequestBody ProductRequest request) {
+        try {
+            return ResponseEntity.status(HttpStatus.CREATED)
+                    .body(productService.createProduct(request));
+        } catch (Exception e) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                   .body(Map.of("error", e.getMessage()));
+        }
+    }
+}
+
+-	Service Layer
+
+@Service
+public class ProductService {
+    @Autowired
+    private ProductRepository productRepo;
+    @Autowired
+    private InventoryRepository inventoryRepo;
+
+    @Transactional
+    public Map<String, Object> createProduct(ProductRequest request) {
+
+        // Validation
+        if (request.getName() == null || request.getSku() == null || request.getPrice() == null) {
+            throw new RuntimeException("Required fields are missing");
+        }
+
+        // SKU uniqueness check
+        if (productRepo.existsBySku(request.getSku())) {
+            throw new RuntimeException("SKU must be unique");
+        }
+
+        // Create Product
+        Product product = new Product();
+        product.setName(request.getName());
+        product.setSku(request.getSku());
+        product.setPrice(new BigDecimal(request.getPrice()));
+
+        productRepo.save(product);
+
+        // Inventory creation
+        if (request.getWarehouseId() != null) {
+            Inventory inventory = new Inventory();
+            inventory.setProductId(product.getId());
+            inventory.setWarehouseId(request.getWarehouseId());
+            inventory.setQuantity(
+                request.getInitialQuantity() != null ? request.getInitialQuantity() : 0
+            );
+
+            inventoryRepo.save(inventory);
+        }
+
+        return Map.of(
+                "message", "Product created",
+                "product_id", product.getId()
+        );
+    }
+}
+
+-	Request DTO
+
+
+public class ProductRequest {
+	private String name;
+ private String sku;
+private String price;
+private Long warehouseId;
+private Integer initialQuantity;
+
+// getters & setters
+}
+
+Part 2: Database Design
+Based on the requirements below, design a database schema. Note: These requirements are intentionally incomplete - you should identify what's missing.
+Given Requirements:
+Companies can have multiple warehouses
+Products can be stored in multiple warehouses with different quantities
+Track when inventory levels change
+Suppliers provide products to companies
+Some products might be "bundles" containing other products
+Solution Part 2:
+- Company Table
+CREATE TABLE companies ( id BIGINT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(255) NOT NULL);
+
+- Warehouses
+CREATE TABLE warehouses ( id BIGINT PRIMARY KEY AUTO_INCREMENT, company_id BIGINT, name VARCHAR(255), location VARCHAR(255), FOREIGN KEY (company_id) REFERENCES companies(id));
+
+
+- Products
+CREATE TABLE products ( id BIGINT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(255) NOT NULL, sku VARCHAR(100) UNIQUE NOT NULL, price DECIMAL(10,2) NOT NULL, threshold INT DEFAULT 10);
+
+- Inventory (Product in multiple warehouses)
+CREATE TABLE inventory ( id BIGINT PRIMARY KEY AUTO_INCREMENT, product_id BIGINT, warehouse_id BIGINT, quantity INT DEFAULT 0,FOREIGN KEY (product_id) REFERENCES products(id), FOREIGN KEY (warehouse_id) REFERENCES warehouses(id), UNIQUE (product_id, warehouse_id));
+- Suppliers
+CREATE TABLE suppliers ( id BIGINT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(255), contact_email VARCHAR(255));
+
+- Product-Supplier Mapping (Many-to-Many)
+CREATE TABLE product_suppliers (product_id BIGINT, supplier_id BIGINT, PRIMARY KEY (product_id, supplier_id), FOREIGN KEY (product_id) REFERENCES products(id), FOREIGN KEY (supplier_id) REFERENCES suppliers(id));
+
+- Inventory Logs (Track changes)
+CREATE TABLE inventory_logs ( id BIGINT PRIMARY KEY AUTO_INCREMENT,  product_id BIGINT, warehouse_id BIGINT, change_quantity INT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (product_id) REFERENCES products(id), FOREIGN KEY (warehouse_id) REFERENCES warehouses(id));
+
+- Bundles (Product as bundle)
+CREATE TABLE bundles (id BIGINT PRIMARY KEY AUTO_INCREMENT, product_id BIGINT UNIQUE, FOREIGN KEY (product_id) REFERENCES products(id));
+
+
+
+- Bundle Items (Products inside bundle)
+CREATE TABLE bundle_items (bundle_id BIGINT, product_id BIGINT, quantity INT, PRIMARY KEY (bundle_id, product_id), FOREIGN KEY (bundle_id) REFERENCES bundles(id), FOREIGN KEY (product_id) REFERENCES products(id));
+
+Part 3: API Implementation
+Implement an endpoint that returns low-stock alerts for a company.
+Business Rules (discovered through previous questions):
+Low stock threshold varies by product type
+Only alert for products with recent sales activity
+Must handle multiple warehouses per company
+Include supplier information for reordering
+Endpoint Specification:
+GET /api/companies/{company_id}/alerts/low-stock
+
+Expected Response Format:
+{
+  "alerts": [
+    {
+      "product_id": 123,
+      "product_name": "Widget A",
+      "sku": "WID-001",
+      "warehouse_id": 456,
+      "warehouse_name": "Main Warehouse",
+      "current_stock": 5,
+      "threshold": 20,
+      "days_until_stockout": 12,
+      "supplier": {
+        "id": 789,
+        "name": "Supplier Corp",
+        "contact_email": "orders@supplier.com"
+      }
+    }
+  ],
+  "total_alerts": 1
+}
+Solution Part 3:
+-	Assumptions
+•	threshold is stored in Product table
+•	Sales data exists
+•	One product can have one primary supplier
+
+-	Controller
+@RestController
+@RequestMapping("/api/companies")
+public class AlertController {
+
+    @Autowired
+    private AlertService alertService;
+
+    @GetMapping("/{companyId}/alerts/low-stock")
+    public ResponseEntity<?> getLowStockAlerts(@PathVariable Long companyId) {
+        return ResponseEntity.ok(alertService.getLowStockAlerts(companyId));
+    }
+}
+
+-	Service Layer
+@Service
+public class AlertService {
+
+    @Autowired
+    private WarehouseRepository warehouseRepo;
+
+    @Autowired
+    private InventoryRepository inventoryRepo;
+
+    @Autowired
+    private ProductRepository productRepo;
+
+    @Autowired
+    private SupplierRepository supplierRepo;
+
+    public Map<String, Object> getLowStockAlerts(Long companyId) {
+
+        List<Map<String, Object>> alerts = new ArrayList<>();
+
+        List<Warehouse> warehouses = warehouseRepo.findByCompanyId(companyId);
+
+        for (Warehouse warehouse : warehouses) {
+
+            List<Inventory> inventories = inventoryRepo.findByWarehouseId(warehouse.getId());
+
+            for (Inventory inv : inventories) {
+
+                Product product = productRepo.findById(inv.getProductId()).orElse(null);
+                if (product == null) continue;
+
+                if (inv.getQuantity() < product.getThreshold()) {
+
+                    double avgDailySales = 1.0; // assumed
+                    int daysUntilStockout = (int) (inv.getQuantity() / avgDailySales);
+
+                    Supplier supplier = supplierRepo.findByProductId(product.getId());
+
+                    Map<String, Object> alert = new HashMap<>();
+                    alert.put("product_id", product.getId());
+                    alert.put("product_name", product.getName());
+                    alert.put("sku", product.getSku());
+                    alert.put("warehouse_id", warehouse.getId());
+                    alert.put("warehouse_name", warehouse.getName());
+                    alert.put("current_stock", inv.getQuantity());
+                    alert.put("threshold", product.getThreshold());
+                    alert.put("days_until_stockout", daysUntilStockout);
+
+                    if (supplier != null) {
+                        Map<String, Object> supplierData = new HashMap<>();
+                        supplierData.put("id", supplier.getId());
+                        supplierData.put("name", supplier.getName());
+                        supplierData.put("contact_email", supplier.getEmail());
+                        alert.put("supplier", supplierData);
+                    } else {
+                        alert.put("supplier", null);
+                    }
+
+                    alerts.add(alert);
+                }
+            }
+        }
+
+        Map<String, Object> response = new HashMap<>();
+        response.put("alerts", alerts);
+        response.put("total_alerts", alerts.size());
+
+        return response;
+    }
+}
